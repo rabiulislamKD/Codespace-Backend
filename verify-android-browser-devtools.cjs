@@ -1,0 +1,60 @@
+'use strict';
+const fs = require('node:fs');
+const main = fs.readFileSync('app/src/main/java/com/codespace/android/MainActivity.kt', 'utf8');
+const app = fs.readFileSync('app/src/main/assets/codespace-web/js/app.js', 'utf8');
+const cdp = fs.readFileSync('app/src/main/java/com/codespace/android/AndroidWebViewCdp.kt', 'utf8');
+const checks = [
+  ['debug builds expose Android WebView remote inspection', /WebView\.setWebContentsDebuggingEnabled\(BuildConfig\.DEBUG\)/.test(main)],
+  ['WebChromeClient captures console messages with bounded buffers', /override fun onConsoleMessage\(message: ConsoleMessage\)/.test(main) && /browserConsoleEvents\.size > 300/.test(main)],
+  ['fetch and XHR network instrumentation is installed after navigation', /window\.fetch=function/.test(main) && /XMLHttpRequest\.prototype\.send/.test(main)],
+  ['network events include status, duration and errors', /durationMs/.test(main) && /recordBrowserNetwork/.test(main)],
+  ['sensitive query parameters are redacted', /isSensitiveName\(key\)/.test(cdp) && /token.*password.*credential/.test(cdp) && /AndroidWebViewCdp\.sanitizeUrl\(raw\)/.test(main)],
+  ['network and console buffers are bounded and support incremental reads', /browserNetworkEvents\.size > 500/.test(main) && /browserConsoleEvents\.filter/.test(main)],
+  ['browser file upload supports Local and SAF workspaces', /private Local workspace|safDocument\(rel\)/.test(main)],
+  ['browser upload validates file count and byte limits', /files\.length\(\) in 1\.\.10/.test(main) && /20L \* 1024L \* 1024L/.test(main)],
+  ['browser upload confines paths to workspace and assigns DataTransfer files', /file\.path\.startsWith\(localRoot\.canonicalPath/.test(main) && /new DataTransfer\(\)/.test(main)],
+  ['upload tool requests user approval before transfer', /approve\('Upload workspace files to this website\?'/s.test(app)],
+  ['accessibility outline derives ARIA names and roles', /aria-labelledby/.test(main) && /TreeDataProvider/.test(main) === false && /"a11y_tree"/.test(main)],
+  ['accessibility and DOM snapshots are routed through Android Local bridge', /bridgeRun\('a11y_tree'/.test(app) && /bridgeRun\('dom_snapshot'/.test(app)],
+  ['no privileged JavaScript interface is exposed to external pages', !/addJavascriptInterface\(.*BrowserPageBridge/.test(main)],
+  ['console and network tool output handles Android diagnostic records', /x\.method \|\| x\.m/.test(app) && /x\.message/.test(app)],
+  ['direct CDP transport connects to the app WebView abstract local socket', /LocalSocketAddress\(socketName\(\), LocalSocketAddress\.Namespace\.ABSTRACT\)/.test(cdp)],
+  ['CDP WebSocket handshake validates the accept key', /Sec-WebSocket-Accept/.test(cdp) && /258EAFA5-E914-47DA-95CA-C5AB0DC85B11/.test(cdp)],
+  ['CDP enables Page, Runtime, Network and Log domains', /command\(\"Page\.enable\"\)/.test(cdp) && /command\(\"Runtime\.enable\"\)/.test(cdp) && /command\(\"Network\.enable\"/.test(cdp) && /command\(\"Log\.enable\"\)/.test(cdp)],
+  ['CDP captures request and response headers with sensitive values redacted', /requestHeaders/.test(cdp) && /responseHeaders/.test(cdp) && /safeHeaders/.test(cdp) && /\[redacted\]/.test(cdp)],
+  ['CDP captures bounded response bodies using Network.getResponseBody', /Network\.getResponseBody/.test(cdp) && /512 \* 1024/.test(cdp) && /2 \* 1024 \* 1024/.test(cdp)],
+  ['CDP captures WebSocket handshake and frame events', /method\.startsWith\(\"Network\.webSocket\"\)/.test(cdp) && /Network\.webSocketFrameReceived/.test(cdp)],
+  ['CDP captures Runtime console and exception events', /Runtime\.consoleAPICalled/.test(main) && /Runtime\.exceptionThrown/.test(main)],
+  ['CDP command execution requires explicit UI approval', /Send Chrome DevTools Protocol command\?/.test(app) && /Enable Chrome DevTools Protocol for this Android browser\?/.test(app)],
+  ['CDP handles fragmented WebSocket messages and continuation frames', /fragments: ByteArrayOutputStream/.test(cdp) && /0x0 ->/.test(cdp) && /Fragmented DevTools message exceeded 2 MB/.test(cdp)],
+  ['CDP event reads redact URL secrets and credential headers', /safeUrl/.test(cdp) && /safeHeaders/.test(cdp) && /request\.remove\(\"postData\"\)/.test(cdp)],
+  ['CDP response-body capture is explicitly opt-in and attempt bounded', /includeBodies && bodyCount < 5/.test(cdp) && /bodyCount\+\+/.test(cdp)],
+  ['Browser agent exposes CDP controls in the canonical source modules', /name: 'browser_devtools'/.test(fs.readFileSync('codespace-core-3.18.4/src-js/08-tools.js', 'utf8')) && /call.name === 'browser_devtools'/.test(fs.readFileSync('codespace-core-3.18.4/src-js/09-browser-bridge.js', 'utf8'))],
+  ['Network tool displays captured headers and optional request/response bodies', /requestHeaders: x\.requestHeaders/.test(app) && /Response body:/.test(app) && /include_bodies: !!a\.include_bodies/.test(app)],
+  ['CDP disconnect closes the socket and restores build-specific debugging state', /AndroidWebViewCdp\.disconnect\(\)/.test(main) && /WebView\.setWebContentsDebuggingEnabled\(BuildConfig\.DEBUG\)/.test(main)],
+  ['Android Local bridge exposes CDP enable, status, command, event and disconnect actions', /cdp_enable/.test(main) && /cdp_status/.test(main) && /cdp_request/.test(main) && /cdp_events/.test(main) && /cdp_disconnect/.test(main)],
+  ['browser upload transfers bounded chunks instead of exceeding the 64 KB WebView script ceiling', /chunkBytes = 32 \* 1024/.test(main) && /f\.chunks\.push/.test(main) && /Transferred file size mismatch/.test(main)],
+  ['browser upload stays bound to its originally selected WebView tab across chunks', /browserEvaluateOn\(uploadWeb/.test(main) && /val uploadWeb = browserRef\.get\(\)/.test(main)],
+  ['browser diagnostics do not block the Android UI thread while draining CDP', /browserDiagnosticsOnWorker\(args: JSONObject\): JSONObject = browserDiagnostics\(args\)/.test(main) && !/browserDiagnosticsOnUiThread/.test(main)],
+  ['diagnostic cursors use monotonically increasing sequence numbers instead of millisecond timestamps', /browserNetworkSequence/.test(main) && /browserConsoleSequence/.test(main) && /optLong\("seq"/.test(main)],
+  ['CDP refuses ambiguous page targets instead of attaching to the first arbitrary WebView', /candidates\.size == 1/.test(cdp) && /Refusing to attach DevTools to a different tab/.test(cdp)],
+  ['CDP URLs and URL-bearing headers redact credentials', /safeUrl\(t\.optString\("url"\)\)/.test(cdp) && /content-location/.test(cdp) && /\[redacted\]/.test(cdp)],
+  ['WebSocket payload contents require explicit body capture approval', /if \(includeBodies\)/.test(cdp) && /payloadOmitted/.test(cdp)],
+  ['CDP dropped-event accounting and disconnected request cleanup are present', /droppedEvents/.test(cdp) && /requests\.clear\(\)/.test(cdp)],
+  ['CDP connection is scoped to the exact Android WebView tab', /fun isConnectedTo\(web: WebView\)/.test(cdp) && /WeakReference<WebView>/.test(cdp) && /connectedWebView = targetWebView/.test(cdp)],
+  ['CDP suppresses duplicate WebView fallback network and console capture only for its attached tab', /CDP is authoritative for its attached WebView/.test(main) && /WebChromeClient as the fallback only/.test(main) && /isConnectedTo\(this@webApply\)/.test(main)],
+  ['synthetic fetch/XHR marker messages are excluded from CDP console output', /message\.startsWith\("__CODESPACE_NET__"\)\) continue/.test(main)],
+  ['closing all browser tabs detaches CDP away from the UI thread', /disconnectBrowserCdpAsync\(\)/.test(main) && /codespace-cdp-close/.test(main)],
+  ['upload assembles transferred files from bounded chunks and releases temporary chunk strings', /const parts=\[\];for\(let ci=0;ci<f\.chunks\.length;ci\+\+\)/.test(main) && /f\.chunks\[ci\]=null/.test(main) && /f\.chunks\.length=0/.test(main) && /new File\(parts,f\.name/.test(main)],
+  ['diagnostic URLs reuse shared credential and fragment sanitization', /fun sanitizeUrl\(raw: String\)/.test(cdp) && /AndroidWebViewCdp\.sanitizeUrl\(raw\)/.test(main)],
+  ['CDP only falls back to a single page target when no active URL was supplied', /want\.isBlank\(\) && candidates\.size == 1/.test(cdp)],
+  ['closing CDP does not disable debugging if a new connection has already opened', /if \(!AndroidWebViewCdp\.isConnected\(\)\) WebView\.setWebContentsDebuggingEnabled\(BuildConfig\.DEBUG\)/.test(main)],
+  ['browser bridge refuses deadlock-prone synchronous fallback on old Android builds', /CS_DEVICE_BROWSER_EP\.test\(pathname\).*localApiCallAsync/s.test(fs.readFileSync('codespace-core-3.18.4/src-js/03-bridge-client.js', 'utf8'))],
+  ['CDP query redaction includes generic API keys, session IDs, CSRF/XSRF and nonce values', /key.*session.*csrf.*xsrf.*nonce/s.test(cdp)],
+  ['raw and summarized CDP body capture require separate native approval', /Capture browser request and WebSocket bodies/.test(main) && /Capture browser request and response bodies/.test(main)],
+  ['CDP response-body capture defaults off', /fun drain\(limit: Int = 300, includeBodies: Boolean = false\)/.test(cdp)],
+];
+let failed = 0;
+for (const [name, ok] of checks) { console.log(`${ok ? 'PASS' : 'FAIL'} ${name}`); if (!ok) failed++; }
+console.log(`${checks.length - failed}/${checks.length} Android browser diagnostics checks passed`);
+process.exitCode = failed ? 1 : 0;

@@ -1,0 +1,761 @@
+import java.security.MessageDigest
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.zip.ZipFile
+
+plugins {
+    id 'com.android.application'
+    id 'org.jetbrains.kotlin.android'
+    id 'com.chaquo.python'
+    id 'com.google.gms.google-services'
+}
+
+// Android PTY JNI staging directory. Keep generated native outputs under build/;
+// never mutate the checked-in JNI binaries while assembling an APK.
+def ptySourceJniRoot = file('src/main/jniLibs')
+def ptyTermuxJniRoot = file('src/main/termuxJniLibs')
+def ptyTermuxArm64Root = new File(ptyTermuxJniRoot, 'arm64-v8a')
+def ptyTermuxPtyLibrary = new File(ptyTermuxArm64Root, 'libcodespace_pty.so')
+def ptyTermuxManifest = new File(ptyTermuxArm64Root, 'codespace-pty-build.json')
+def ptyGeneratedJniRoot = layout.buildDirectory.dir('generated/pty-native/jni').get().asFile
+def ptyGeneratedLibrary = new File(ptyGeneratedJniRoot, 'arm64-v8a/libcodespace_pty.so')
+def ptyNativeSource = rootProject.file('app/src/main/cpp/native-pty.cpp')
+def ptyJniRequiredSymbols = [
+    'Java_com_codespace_android_NativePty_startWithEnv',
+    'Java_com_codespace_android_NativePty_read',
+    'Java_com_codespace_android_NativePty_write',
+    'Java_com_codespace_android_NativePty_resize',
+    'Java_com_codespace_android_NativePty_waitForExit',
+    'Java_com_codespace_android_NativePty_stop',
+    'Java_com_codespace_android_NativePty_signal',
+    'Java_com_codespace_android_NativePty_closeFd',
+    'Java_com_codespace_android_NativePty_stopProcessGroup'
+]
+
+def ptyNdkRoots = []
+['ANDROID_NDK_HOME', 'ANDROID_NDK_ROOT'].each { key ->
+    String value = System.getenv(key)
+    if (value != null && !value.trim().isEmpty()) ptyNdkRoots.add(new File(value.trim()))
+}
+String sdkRootValue = System.getenv('ANDROID_SDK_ROOT') ?: System.getenv('ANDROID_HOME')
+if (sdkRootValue != null && !sdkRootValue.trim().isEmpty()) {
+    ptyNdkRoots.add(new File(sdkRootValue.trim(), 'ndk/27.2.12479018'))
+}
+String codespaceToolchainValue = System.getenv('CODESPACE_TOOLCHAIN_HOME')
+if (codespaceToolchainValue != null && !codespaceToolchainValue.trim().isEmpty()) {
+    File toolchainRoot = new File(codespaceToolchainValue.trim())
+    ptyNdkRoots.add(new File(toolchainRoot, 'android-ndk'))
+    ptyNdkRoots.add(new File(toolchainRoot, 'ndk/27.2.12479018'))
+}
+String hostOs = System.getProperty('os.name').toLowerCase()
+String hostArch = System.getProperty('os.arch').toLowerCase()
+String ndkHostTag = null
+if (hostOs.contains('linux') && (hostArch == 'amd64' || hostArch == 'x86_64')) ndkHostTag = 'linux-x86_64'
+else if (hostOs.contains('mac') && (hostArch == 'aarch64' || hostArch == 'arm64')) ndkHostTag = 'darwin-arm64'
+else if (hostOs.contains('mac')) ndkHostTag = 'darwin-x86_64'
+else if (hostOs.contains('windows') && (hostArch == 'amd64' || hostArch == 'x86_64')) ndkHostTag = 'windows-x86_64'
+def ptyNdkCompiler = null
+def ptyNdkNm = null
+if (ndkHostTag != null) {
+    for (File ndkRoot : ptyNdkRoots) {
+        String compilerSuffix = ndkHostTag == 'windows-x86_64' ? '.cmd' : ''
+        String executableSuffix = ndkHostTag == 'windows-x86_64' ? '.exe' : ''
+        File candidateCompiler = new File(ndkRoot, "toolchains/llvm/prebuilt/${ndkHostTag}/bin/aarch64-linux-android26-clang++${compilerSuffix}")
+        File candidateNm = new File(ndkRoot, "toolchains/llvm/prebuilt/${ndkHostTag}/bin/llvm-nm${executableSuffix}")
+        if (candidateCompiler.isFile() && candidateNm.isFile()) {
+            ptyNdkCompiler = candidateCompiler
+            ptyNdkNm = candidateNm
+            break
+        }
+    }
+}
+
+// Verify the actual dynamic JNI exports, not just matching text in ELF strings.
+// Host-independent ELF64 parser. Android Local may not have an NDK llvm-nm binary,
+// so a verified Termux artifact must still be checked against its real .dynsym table.
+def ptyElfInfo = { File binary ->
+    try {
+        if (binary == null || !binary.isFile() || binary.length() < 64L || binary.length() > Integer.MAX_VALUE) return null
+        byte[] bytes = binary.bytes
+        if ((bytes[0] & 0xff) != 0x7f || (bytes[1] & 0xff) != 69 || (bytes[2] & 0xff) != 76 || (bytes[3] & 0xff) != 70 ||
+            (bytes[4] & 0xff) != 2 || (bytes[5] & 0xff) != 1) return null
+        ByteBuffer elf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+        int elfType = elf.getShort(16) & 0xffff
+        int machine = elf.getShort(18) & 0xffff
+        long sectionOffset = elf.getLong(40)
+        int sectionEntrySize = elf.getShort(58) & 0xffff
+        int sectionCount = elf.getShort(60) & 0xffff
+        if (sectionOffset < 64 || sectionEntrySize < 64 || sectionCount <= 0 ||
+            sectionOffset + (long) sectionEntrySize * sectionCount > bytes.length) return null
+        def sections = []
+        for (int i = 0; i < sectionCount; i++) {
+            int off = (int) (sectionOffset + (long) i * sectionEntrySize)
+            sections.add([
+                type: elf.getInt(off + 4),
+                offset: elf.getLong(off + 24),
+                size: elf.getLong(off + 32),
+                link: elf.getInt(off + 40),
+                entsize: elf.getLong(off + 56)
+            ])
+        }
+        Set<String> dynamicFunctions = [] as Set<String>
+        Set<String> neededLibraries = [] as Set<String>
+        sections.each { section ->
+            if (section.type == 11 && section.link >= 0 && section.link < sections.size() &&
+                section.offset >= 0 && section.size >= 0 && section.entsize >= 24 &&
+                section.offset + section.size <= bytes.length) {
+                def strings = sections[section.link]
+                if (strings.offset < 0 || strings.size < 0 || strings.offset + strings.size > bytes.length) return
+                int start = (int) section.offset
+                int count = (int) (section.size / section.entsize)
+                int strStart = (int) strings.offset
+                int strLength = (int) strings.size
+                for (int i = 0; i < count; i++) {
+                    int sym = start + (int) (i * section.entsize)
+                    long nameOffsetLong = elf.getInt(sym) & 0xffffffffL
+                    int info = elf.get(sym + 4) & 0xff
+                    int sectionIndex = elf.getShort(sym + 6) & 0xffff
+                    int binding = info >>> 4
+                    int type = info & 0x0f
+                    if (nameOffsetLong <= 0 || nameOffsetLong >= strLength || sectionIndex == 0 || !(binding in [1, 2]) || type != 2) continue
+                    int nameOffset = strStart + (int) nameOffsetLong
+                    int end = nameOffset
+                    int limit = strStart + strLength
+                    while (end < limit && bytes[end] != 0) end++
+                    if (end > nameOffset && end <= limit) {
+                        dynamicFunctions.add(new String(bytes, nameOffset, end - nameOffset, 'UTF-8'))
+                    }
+                }
+            }
+            // Independently parse DT_NEEDED entries from .dynamic. Do not trust only
+            // the JSON manifest written by the Termux process when accepting APK inputs.
+            if (section.type == 6 && section.link >= 0 && section.link < sections.size() &&
+                section.offset >= 0 && section.size >= 0 && section.entsize >= 16 &&
+                section.offset + section.size <= bytes.length) {
+                def strings = sections[section.link]
+                if (strings.offset < 0 || strings.size < 0 || strings.offset + strings.size > bytes.length) return
+                int start = (int) section.offset
+                int count = (int) (section.size / section.entsize)
+                int strStart = (int) strings.offset
+                int strLength = (int) strings.size
+                for (int i = 0; i < count; i++) {
+                    int entry = start + (int) (i * section.entsize)
+                    long tag = elf.getLong(entry)
+                    long value = elf.getLong(entry + 8)
+                    if (tag != 1L || value <= 0 || value >= strLength) continue
+                    int nameStart = strStart + (int) value
+                    int end = nameStart
+                    int limit = strStart + strLength
+                    while (end < limit && bytes[end] != 0) end++
+                    if (end > nameStart && end <= limit) {
+                        neededLibraries.add(new String(bytes, nameStart, end - nameStart, 'UTF-8'))
+                    }
+                }
+            }
+        }
+        return [type: elfType, machine: machine, dynamicFunctions: dynamicFunctions, neededLibraries: neededLibraries]
+    } catch (Throwable ignored) {
+        return null
+    }
+}
+
+def ptyElfHasRequiredSymbols = { File binary ->
+    def info = ptyElfInfo(binary)
+    return info != null && info.type == 3 && info.machine == 183 && !info.neededLibraries.contains('libc++_shared.so') && ptyJniRequiredSymbols.every { info.dynamicFunctions.contains(it) }
+}
+
+def ptySha256 = { File binary ->
+    if (binary == null || !binary.isFile()) return ''
+    MessageDigest digest = MessageDigest.getInstance('SHA-256')
+    binary.withInputStream { input ->
+        byte[] buffer = new byte[65536]
+        int read
+        while ((read = input.read(buffer)) != -1) digest.update(buffer, 0, read)
+    }
+    return digest.digest().collect { String.format('%02x', it) }.join()
+}
+
+def ptyTermuxArtifactValid = {
+    try {
+        if (!ptyTermuxPtyLibrary.isFile() || ptyTermuxPtyLibrary.length() < 4096 || !ptyTermuxManifest.isFile()) return false
+        def manifest = new groovy.json.JsonSlurper().parse(ptyTermuxManifest)
+        def ptyInfo = ptyElfInfo(ptyTermuxPtyLibrary)
+        Set<String> allowedNeeded = ['libc.so', 'libm.so', 'libdl.so', 'liblog.so', 'libandroid.so'] as Set<String>
+        def needed = manifest.verifiedNeededLibraries
+        Set<String> actualNeeded = [] as Set<String>
+        if (ptyInfo != null) actualNeeded.addAll(ptyInfo.neededLibraries)
+        return manifest.schema == 1 && manifest.abi == 'arm64-v8a' && manifest.targetApi == 26 &&
+            manifest.source == 'app/src/main/cpp/native-pty.cpp' && manifest.sourceSha256 == ptySha256(ptyNativeSource) &&
+            manifest.library == 'libcodespace_pty.so' && manifest.librarySha256 == ptySha256(ptyTermuxPtyLibrary) &&
+            manifest.requiredDynamicJniSymbols instanceof List && ptyJniRequiredSymbols.every { manifest.requiredDynamicJniSymbols.contains(it) } &&
+            needed instanceof List && !needed.contains('libc++_shared.so') && needed.every { allowedNeeded.contains(it) } &&
+            actualNeeded == (needed as Set<String>) && ptyInfo != null && ptyInfo.type == 3 && ptyInfo.machine == 183 &&
+            !ptyInfo.neededLibraries.contains('libc++_shared.so') && ptyJniRequiredSymbols.every { ptyInfo.dynamicFunctions.contains(it) }
+    } catch (Throwable ignored) {
+        return false
+    }
+}
+
+def ptyBinaryHasRequiredSymbols = { File binary ->
+    if (binary == null || !binary.isFile() || binary.length() < 4096 || !ptyElfHasRequiredSymbols(binary)) return false
+    if (ptyNdkNm == null || !ptyNdkNm.isFile()) return true
+    ByteArrayOutputStream symbolsOut = new ByteArrayOutputStream()
+    ByteArrayOutputStream symbolsErr = new ByteArrayOutputStream()
+    try {
+        def result = exec {
+            commandLine ptyNdkNm.absolutePath, '--dynamic', '--defined-only', '--format=posix', binary.absolutePath
+            standardOutput = symbolsOut
+            errorOutput = symbolsErr
+            ignoreExitValue = true
+        }
+        if (result.exitValue != 0) return false
+        Set<String> exported = symbolsOut.toString('UTF-8').readLines().collect { line ->
+            String trimmed = line.trim()
+            trimmed.isEmpty() ? '' : trimmed.split(/\s+/)[0]
+        }.findAll { !it.isEmpty() } as Set<String>
+        return ptyJniRequiredSymbols.every { exported.contains(it) }
+    } catch (Throwable ignored) {
+        return false
+    }
+}
+
+android {
+    buildFeatures { buildConfig true }
+    namespace 'com.codespace.android'
+    compileSdk 35
+    ndkVersion '27.2.12479018'
+    defaultConfig {
+        applicationId 'com.codespace.android'
+        minSdk 26
+        targetSdk 35
+        versionCode 31897
+        versionName '3.19.1-android-v51.27'
+        buildConfigField 'String', 'NODE_RUNTIME_VERSION', '"24.22.1"'
+        buildConfigField 'boolean', 'NODE_RUNTIME_INCLUDED', 'true'
+        // The PTY JNI library and other checked-in native libraries are staged under
+        // build/generated before packaging; the checked-in sources remain untouched.
+        ndk { abiFilters 'arm64-v8a' }
+    }
+
+    sourceSets {
+        main {
+            jniLibs.srcDirs = [ptyGeneratedJniRoot, layout.buildDirectory.dir('generated/node-mobile/jni').get().asFile]
+        }
+    }
+
+    packaging {
+        jniLibs { useLegacyPackaging = true }
+    }
+
+    compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+    kotlinOptions { jvmTarget = '17' }
+}
+
+
+// Stage checked-in native libraries, then rebuild the interactive PTY bridge from
+// the current C++ source when a matching Android NDK host compiler is available.
+// This keeps Gradle outputs in build/ and prevents source-tree mutation.
+tasks.register('buildNativePtyAndroid') {
+    group = 'build'
+    description = 'Stages and ABI-verifies the arm64 Android terminal PTY JNI library from NDK or a verified Termux on-device build.'
+    inputs.dir(ptySourceJniRoot)
+    inputs.dir(ptyTermuxJniRoot)
+    inputs.file(ptyNativeSource)
+    inputs.property('androidNdkVersion', '27.2.12479018')
+    outputs.dir(ptyGeneratedJniRoot)
+    outputs.upToDateWhen {
+        // Android Local has no reliable way to infer whether Termux output was freshly
+        // replaced; rerun the staging/manifest verification on each local APK build.
+        if (ptyNdkCompiler == null || ptyNdkNm == null) return false
+        return ptyBinaryHasRequiredSymbols(ptyGeneratedLibrary) && ptyGeneratedLibrary.lastModified() >= ptyNativeSource.lastModified()
+    }
+    doLast {
+        boolean termuxReady = ptyTermuxArtifactValid()
+        delete(ptyGeneratedJniRoot)
+        ptyGeneratedJniRoot.mkdirs()
+
+        // Preserve all other native helpers, especially the app's pinned libc++ runtime.
+        // The Termux-built PTY is compiled with -nostdlib++ and must not replace that runtime.
+        copy {
+            from ptySourceJniRoot
+            into ptyGeneratedJniRoot
+            exclude '**/libcodespace_pty.so'
+        }
+
+        if (ptyNdkCompiler == null || !ptyNdkCompiler.isFile() || ptyNdkNm == null || !ptyNdkNm.isFile()) {
+            if (termuxReady) {
+                File generatedArm64 = new File(ptyGeneratedJniRoot, 'arm64-v8a')
+                generatedArm64.mkdirs()
+                copy { from ptyTermuxPtyLibrary; into generatedArm64 }
+                File copiedPty = new File(generatedArm64, 'libcodespace_pty.so')
+                if (!ptyElfHasRequiredSymbols(copiedPty) || ptySha256(copiedPty) != ptySha256(ptyTermuxPtyLibrary)) {
+                    throw new GradleException('Termux PTY library changed while Gradle staged it. Refusing to package the artifact.')
+                }
+                logger.lifecycle('Accepted Termux ARM64 PTY artifact: source hash, manifest, ELF machine, dynamic JNI exports, and system-only dependencies verified; app libc++ runtime preserved.')
+                return
+            }
+            File legacyLibrary = new File(ptySourceJniRoot, 'arm64-v8a/libcodespace_pty.so')
+            if (!legacyLibrary.isFile()) throw new GradleException('The baseline PTY JNI helper is missing: ' + legacyLibrary)
+            File generatedArm64 = new File(ptyGeneratedJniRoot, 'arm64-v8a')
+            generatedArm64.mkdirs()
+            copy { from legacyLibrary; into generatedArm64 }
+            logger.warn('No Android NDK compiler and no valid Termux PTY artifact were found. The legacy JNI helper is packaged only for stopProcessGroup cleanup; interactive PTY remains unavailable and the runtime ABI probe will report this. Install the Termux clang, llvm and ndk-sysroot packages, then run android_native_pty_build before building the APK.')
+            return
+        }
+
+        File legacyLibrary = new File(ptySourceJniRoot, 'arm64-v8a/libcodespace_pty.so')
+        File generatedArm64 = new File(ptyGeneratedJniRoot, 'arm64-v8a')
+        generatedArm64.mkdirs()
+        if (ptyBinaryHasRequiredSymbols(legacyLibrary) && legacyLibrary.lastModified() >= ptyNativeSource.lastModified()) {
+            copy { from legacyLibrary; into generatedArm64 }
+            logger.lifecycle('Staged existing PTY library: all required dynamic JNI exports verified.')
+            return
+        }
+        File temporary = new File(generatedArm64, 'libcodespace_pty.so.tmp')
+        temporary.delete()
+        def compilerArguments = [
+            '-std=c++20', '-O2', '-fPIC', '-shared', '-nostdlib++', '-fno-exceptions', '-fno-rtti', '-Wl,--no-undefined',
+            '-Wl,-soname,libcodespace_pty.so',
+            ptyNativeSource.absolutePath, '-o', temporary.absolutePath
+        ]
+        exec {
+            if (ndkHostTag == 'windows-x86_64') {
+                commandLine(['cmd', '/c', ptyNdkCompiler.absolutePath] + compilerArguments)
+            } else {
+                commandLine([ptyNdkCompiler.absolutePath] + compilerArguments)
+            }
+        }
+        def temporaryInfo = ptyElfInfo(temporary)
+        if (!ptyBinaryHasRequiredSymbols(temporary) || temporaryInfo == null ||
+            temporaryInfo.neededLibraries.contains('libc++_shared.so')) {
+            temporary.delete()
+            throw new GradleException('Native PTY compilation must export every required JNI symbol and remain independent of libc++_shared.so. Refusing to package it.')
+        }
+        File finalLibrary = new File(generatedArm64, 'libcodespace_pty.so')
+        if (!temporary.renameTo(finalLibrary)) {
+            temporary.copyTo(finalLibrary, true)
+            temporary.delete()
+        }
+        if (!ptyBinaryHasRequiredSymbols(finalLibrary)) {
+            throw new GradleException('Final staged PTY binary failed its dynamic JNI symbol check.')
+        }
+        logger.lifecycle('Built and dynamically ABI-verified ' + finalLibrary + ' from native-pty.cpp.')
+    }
+}
+
+chaquopy {
+    defaultConfig {
+        // Python 3.13 is supported on current 64-bit Android ABIs.
+        version = '3.13'
+        // Keep source files as source so local AndroidIDE builds do not need a
+        // separate host Python interpreter just to precompile bytecode.
+        pyc { src = false }
+    }
+}
+
+dependencies {
+    // Firebase shared project integration (Desktop + Android).
+    // Pin a BOM whose Kotlin metadata is <= 2.0 so the project's Kotlin 2.0.21
+    // compiler can read these artifacts (35.x requires Kotlin 2.4 metadata).
+    implementation platform('com.google.firebase:firebase-bom:32.7.0')
+    implementation 'com.google.firebase:firebase-auth'
+    implementation 'com.google.firebase:firebase-firestore'
+    implementation 'com.google.firebase:firebase-storage'
+    implementation 'com.google.firebase:firebase-messaging'
+    implementation 'com.google.firebase:firebase-analytics'
+    // Google Sign-In through Android Credential Manager (Firebase recommended flow).
+    implementation 'androidx.credentials:credentials:1.3.0'
+    implementation 'androidx.credentials:credentials-play-services-auth:1.3.0'
+    implementation 'com.google.android.libraries.identity.googleid:googleid:1.1.1'
+    implementation 'androidx.documentfile:documentfile:1.0.1'
+    implementation 'org.eclipse.jgit:org.eclipse.jgit:6.10.0.202406032230-r'
+}
+
+
+// Node.js Mobile 24.22.1-0 (full ICU + Inspector) is pinned to a reviewed
+// GitHub release asset and verified by SHA-256 before any native binary is used.
+// The binary is fetched at build time rather than checked into this source ZIP.
+def nodeMobileVersion = '24.22.1-0'
+def nodeMobileArchiveSha256 = 'd6fd9f610fe5d81fede8f0d400c5a62723247725a19831835f15abf4f0604250'
+def nodeMobileAssetUrl = "https://github.com/fogtape/nodejs-mobile/releases/download/v${nodeMobileVersion}/nodejs-mobile-android-${nodeMobileVersion}.zip"
+def nodeMobileRoot = layout.buildDirectory.dir('generated/node-mobile').get().asFile
+
+// Bundle the existing CodeSpace xterm terminal UI assets for native Android Local mode.
+// Both npm tarballs are pinned by their registry SHA-512 integrity values; the app
+// never downloads JavaScript from a CDN at runtime.
+def terminalAssetsRoot = layout.buildDirectory.dir('generated/terminal-assets').get().asFile
+android.sourceSets.main.assets.srcDirs += [terminalAssetsRoot]
+def terminalPackages = [
+    [name: 'xterm', version: '6.0.0', file: 'xterm-6.0.0.tgz',
+     url: 'https://registry.npmjs.org/@xterm/xterm/-/xterm-6.0.0.tgz',
+     integrity: 'TQwDdQGtwwDt+2cgKDLn0IRaSxYu1tSUjgKarSDkUM0ZNiSRXFpjxEsvc/Zgc5kq5omJ+V0a8/kIM2WD3sMOYg=='],
+    [name: 'addon-fit', version: '0.11.0', file: 'addon-fit-0.11.0.tgz',
+     url: 'https://registry.npmjs.org/@xterm/addon-fit/-/addon-fit-0.11.0.tgz',
+     integrity: 'jYcgT6xtVYhnhgxh3QgYDnnNMYTcf8ElbxxFzX0IZo+vabQqSPAjC3c1wJrKB5E19VwQei89QCiZZP86DCPF7g==']
+]
+def nodeMobileZip = layout.buildDirectory.file("downloads/nodejs-mobile-android-${nodeMobileVersion}.zip").get().asFile
+
+tasks.register('prepareTerminalAssets') {
+    inputs.property('pinnedTerminalPackages', terminalPackages.collect { [it.name, it.version, it.integrity] }.toString())
+    outputs.files(
+        new File(terminalAssetsRoot, 'codespace-web/vendor/xterm.js'),
+        new File(terminalAssetsRoot, 'codespace-web/vendor/xterm.css'),
+        new File(terminalAssetsRoot, 'codespace-web/vendor/addon-fit.js'),
+        new File(terminalAssetsRoot, 'codespace-web/vendor/THIRD-PARTY-XTERM-LICENSES.txt')
+    )
+    doLast {
+        def verifyIntegrity = { File file, String expected ->
+            def digest = MessageDigest.getInstance('SHA-512')
+            file.withInputStream { input ->
+                byte[] buffer = new byte[256 * 1024]
+                int n
+                while ((n = input.read(buffer)) > 0) digest.update(buffer, 0, n)
+            }
+            return Base64.encoder.encodeToString(digest.digest()) == expected
+        }
+        def downloads = layout.buildDirectory.dir('downloads/terminal').get().asFile
+        def staging = layout.buildDirectory.dir('tmp/terminal-assets').get().asFile
+        downloads.mkdirs()
+        if (staging.exists()) staging.deleteDir()
+        staging.mkdirs()
+        terminalPackages.each { pkg ->
+            File archive = new File(downloads, pkg.file)
+            if (!archive.isFile() || !verifyIntegrity(archive, pkg.integrity)) {
+                File partial = new File(downloads, pkg.file + '.part')
+                partial.delete()
+                logger.lifecycle("Downloading verified @xterm/${pkg.name}@${pkg.version}…")
+                def connection = new URL(pkg.url).openConnection()
+                connection.connectTimeout = 20000
+                connection.readTimeout = 120000
+                connection.setRequestProperty('User-Agent', 'CodeSpace-Android-Build/3.18.4')
+                connection.inputStream.withCloseable { input ->
+                    partial.withOutputStream { output ->
+                        byte[] buffer = new byte[256 * 1024]
+                        int n
+                        while ((n = input.read(buffer)) > 0) output.write(buffer, 0, n)
+                    }
+                }
+                if (!verifyIntegrity(partial, pkg.integrity)) {
+                    partial.delete()
+                    throw new GradleException("@xterm/${pkg.name}@${pkg.version} SHA-512 integrity verification failed")
+                }
+                if (archive.exists()) archive.delete()
+                if (!partial.renameTo(archive)) throw new GradleException("Could not finalize @xterm/${pkg.name} archive")
+            }
+            if (!verifyIntegrity(archive, pkg.integrity)) throw new GradleException("Cached @xterm/${pkg.name} archive integrity mismatch")
+            def extracted = new File(staging, pkg.name)
+            extracted.mkdirs()
+            ant.untar(src: archive, dest: extracted, compression: 'gzip')
+        }
+        def xtermPkg = new File(staging, 'xterm/package')
+        def fitPkg = new File(staging, 'addon-fit/package')
+        def files = [
+            'codespace-web/vendor/xterm.js': new File(xtermPkg, 'lib/xterm.js'),
+            'codespace-web/vendor/xterm.css': new File(xtermPkg, 'css/xterm.css'),
+            'codespace-web/vendor/addon-fit.js': new File(fitPkg, 'lib/addon-fit.js')
+        ]
+        files.each { relative, source ->
+            if (!source.isFile() || source.length() < 100) throw new GradleException("Pinned xterm package is missing or unexpectedly small: ${source}")
+        }
+        String xtermJsText = new File(xtermPkg, 'lib/xterm.js').getText('UTF-8')
+        String fitJsText = new File(fitPkg, 'lib/addon-fit.js').getText('UTF-8')
+        String cssText = new File(xtermPkg, 'css/xterm.css').getText('UTF-8')
+        if (!xtermJsText.contains('Terminal') || !fitJsText.contains('FitAddon') || !cssText.contains('.xterm')) {
+            throw new GradleException('Pinned xterm archives do not contain the expected browser bundles and stylesheet.')
+        }
+        // Validate every input before touching the output tree, so an incomplete download
+        // cannot leave a half-updated set of terminal assets in the APK staging directory.
+        files.each { relative, source ->
+            File target = new File(terminalAssetsRoot, relative)
+            target.parentFile.mkdirs()
+            java.nio.file.Files.copy(source.toPath(), target.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        }
+        File licenses = new File(terminalAssetsRoot, 'codespace-web/vendor/THIRD-PARTY-XTERM-LICENSES.txt')
+        licenses.parentFile.mkdirs()
+        licenses.text = "@xterm/xterm 6.0.0\n" + new File(xtermPkg, 'LICENSE').getText('UTF-8') +
+            "\n\n@xterm/addon-fit 0.11.0\n" + new File(fitPkg, 'LICENSE').getText('UTF-8')
+        logger.lifecycle('Prepared offline-bundled xterm.js 6.0.0 + FitAddon 0.11.0 for Android APK assets (SHA-512 verified).')
+    }
+}
+
+tasks.register('prepareNodeMobileRuntime') {
+    outputs.upToDateWhen {
+        new File(nodeMobileRoot, 'jni/arm64-v8a/libnode.so').isFile() &&
+        new File(nodeMobileRoot, 'jni/x86_64/libnode.so').isFile() &&
+        new File(nodeMobileRoot, 'include/node/node.h').isFile() &&
+        new File(nodeMobileRoot, '.verified').isFile() &&
+        new File(nodeMobileRoot, '.verified').text.trim() == nodeMobileArchiveSha256
+    }
+    outputs.file(new File(nodeMobileRoot, 'jni/arm64-v8a/libnode.so'))
+    outputs.file(new File(nodeMobileRoot, 'jni/x86_64/libnode.so'))
+    outputs.file(new File(nodeMobileRoot, 'include/node/node.h'))
+    doLast {
+        def sha256 = { File file ->
+            def md = MessageDigest.getInstance('SHA-256')
+            file.withInputStream { input ->
+                byte[] buffer = new byte[1024 * 1024]
+                int n
+                while ((n = input.read(buffer)) > 0) md.update(buffer, 0, n)
+            }
+            md.digest().collect { String.format('%02x', it & 0xff) }.join()
+        }
+        def arm64 = new File(nodeMobileRoot, 'jni/arm64-v8a/libnode.so')
+        def x64 = new File(nodeMobileRoot, 'jni/x86_64/libnode.so')
+        def header = new File(nodeMobileRoot, 'include/node/node.h')
+        if (arm64.isFile() && x64.isFile() && header.isFile() && new File(nodeMobileRoot, '.verified').text.trim() == nodeMobileArchiveSha256) {
+            logger.lifecycle("Verified Node.js Mobile ${nodeMobileVersion} runtime already prepared")
+            return
+        }
+        nodeMobileZip.parentFile.mkdirs()
+        if (!nodeMobileZip.isFile() || sha256(nodeMobileZip) != nodeMobileArchiveSha256) {
+            def tmp = new File(nodeMobileZip.parentFile, nodeMobileZip.name + '.part')
+            tmp.delete()
+            logger.lifecycle("Downloading pinned Node.js Mobile ${nodeMobileVersion} (about 113 MB)…")
+            def connection = new URL(nodeMobileAssetUrl).openConnection()
+            connection.connectTimeout = 20000
+            connection.readTimeout = 120000
+            connection.setRequestProperty('User-Agent', 'CodeSpace-Android-Build/3.18.4')
+            connection.setRequestProperty('Accept', 'application/octet-stream')
+            connection.inputStream.withCloseable { input ->
+                tmp.withOutputStream { output ->
+                    byte[] buffer = new byte[1024 * 1024]
+                    int n
+                    while ((n = input.read(buffer)) > 0) output.write(buffer, 0, n)
+                }
+            }
+            if (sha256(tmp) != nodeMobileArchiveSha256) {
+                tmp.delete()
+                throw new GradleException('Node.js Mobile archive SHA-256 verification failed; runtime was not installed.')
+            }
+            if (nodeMobileZip.exists()) nodeMobileZip.delete()
+            if (!tmp.renameTo(nodeMobileZip)) throw new GradleException('Could not finalize verified Node.js runtime download.')
+        }
+        if (sha256(nodeMobileZip) != nodeMobileArchiveSha256) throw new GradleException('Pinned Node.js archive hash mismatch.')
+
+        def staging = new File(nodeMobileRoot.parentFile, 'node-mobile-staging')
+        if (staging.exists()) staging.deleteDir()
+        staging.mkdirs()
+        def wanted = [
+            'bin/arm64-v8a/libnode.so': new File(staging, 'jni/arm64-v8a/libnode.so'),
+            'bin/x86_64/libnode.so': new File(staging, 'jni/x86_64/libnode.so')
+        ]
+        long extractedBytes = 0
+        new ZipFile(nodeMobileZip).withCloseable { zip ->
+            def entries = zip.entries()
+            while (entries.hasMoreElements()) {
+                def entry = entries.nextElement()
+                def name = entry.name.replace('\\\\', '/')
+                if (entry.directory || name.startsWith('/') || name.split('/').any { it == '..' }) continue
+                File target = wanted[name]
+                if (target == null && name.startsWith('include/node/')) target = new File(staging, name)
+                if (target == null) continue
+                target = target.canonicalFile
+                if (!target.path.startsWith(staging.canonicalPath + File.separator)) throw new GradleException("Unsafe Node runtime archive path: ${name}")
+                target.parentFile.mkdirs()
+                zip.getInputStream(entry).withCloseable { input ->
+                    target.withOutputStream { output ->
+                        byte[] buffer = new byte[256 * 1024]
+                        int n
+                        while ((n = input.read(buffer)) > 0) {
+                            extractedBytes += n
+                            if (extractedBytes > 350L * 1024L * 1024L) throw new GradleException('Node runtime expanded beyond the 350 MB safety limit.')
+                            output.write(buffer, 0, n)
+                        }
+                    }
+                }
+            }
+        }
+        for (String required : ['jni/arm64-v8a/libnode.so', 'jni/x86_64/libnode.so', 'include/node/node.h', 'include/node/node_version.h']) {
+            if (!new File(staging, required).isFile()) throw new GradleException("Pinned Node archive is missing required file: ${required}")
+        }
+        new File(staging, '.verified').text = nodeMobileArchiveSha256 + '\n'
+        if (nodeMobileRoot.exists()) nodeMobileRoot.deleteDir()
+        if (!staging.renameTo(nodeMobileRoot)) throw new GradleException('Could not install the extracted Node runtime into the Gradle build directory.')
+        logger.lifecycle("Prepared verified Node.js Mobile ${nodeMobileVersion}: ARM64 + x86_64, full ICU and Inspector")
+    }
+}
+
+// Build the verified GNU Bash runtime as an APK asset. The binary is built for
+// Android/Bionic with the configured NDK; the app installs it atomically into
+// filesDir and verifies its SHA-256 before exposing the Bash shell.
+def bashRuntimeRoot = layout.buildDirectory.dir('generated/bash-runtime/assets/codespace-runtime/bash').get().asFile
+tasks.register('prepareBashRuntime') {
+    outputs.dir(bashRuntimeRoot)
+    outputs.upToDateWhen {
+        def arm64 = new File(bashRuntimeRoot, 'arm64-v8a')
+        def binary = new File(arm64, 'bash')
+        def checksum = new File(arm64, 'bash.sha256')
+        binary.isFile() && checksum.isFile() && checksum.text.trim() ==~ /[a-fA-F0-9]{64}/
+    }
+    doLast {
+        // The cross-compile script needs a Linux/macOS host plus the Android NDK. On other
+        // hosts (e.g. Windows desktop builds) the app falls back to Termux's own bash at
+        // runtime (AndroidBashRuntime.ensureInstalled returns null when the asset is absent),
+        // so skip bundling rather than failing the whole APK build.
+        def os = System.getProperty('os.name').toLowerCase()
+        def canCrossCompile = (os.contains('linux') || os.contains('darwin') || os.contains('mac')) &&
+                System.getenv('ANDROID_NDK_HOME')
+        if (!canCrossCompile) {
+            logger.lifecycle('Skipping bundled Bash runtime: cross-compile needs Linux/macOS + ANDROID_NDK_HOME; app will use Termux bash at runtime.')
+            return
+        }
+        exec {
+            workingDir rootProject.projectDir
+            commandLine 'bash', 'scripts/build-bash-android.sh'
+        }
+        def binary = new File(bashRuntimeRoot, 'arm64-v8a/bash')
+        def checksum = new File(bashRuntimeRoot, 'arm64-v8a/bash.sha256')
+        if (!binary.isFile() || !checksum.isFile() || !(checksum.text.trim() ==~ /[a-fA-F0-9]{64}/)) {
+            throw new GradleException('Bash runtime build did not produce a verified ARM64 binary and SHA-256 file.')
+        }
+    }
+}
+
+tasks.named('preBuild').configure { dependsOn('prepareNodeMobileRuntime', 'prepareTerminalAssets', 'buildNativePtyAndroid') }
+tasks.named('preBuild').configure { dependsOn(tasks.named('prepareBashRuntime')) }
+tasks.configureEach { task ->
+    if (task.name.startsWith('merge') && task.name.contains('JniLibFolders')) {
+        task.dependsOn('prepareNodeMobileRuntime', 'buildNativePtyAndroid')
+    }
+    if (task.name.startsWith('merge') && task.name.endsWith('Assets')) task.dependsOn('prepareTerminalAssets')
+}
+
+// ---------------------------------------------------------------------------
+// v47.7 AntiGem OpenCode bridge (pinned upstream commit 3cd7110b).
+// The packaged binary and its complete corresponding source are verified at build
+// time. The GPL archive is generated from the same source tree used for the build.
+// ---------------------------------------------------------------------------
+def antiGemBinary = file('src/main/assets/antigem-opencode/libcodespace_opencode_bridge.so')
+def antiGemSource = rootProject.file('third_party/antigem-opencode')
+def antiGemBinarySha256 = '1729db4afb39247c9d37010bba5df7398d183c092b4bd7d09036ba24f1ed9014'
+
+tasks.register('verifyAntiGemOpenCodeBridge') {
+    group = 'verification'
+    description = 'Verifies the pinned AntiGem bridge binary, source, license and GPL notices.'
+    doLast {
+        if (!antiGemBinary.isFile()) throw new GradleException('AntiGem bridge binary is missing: ' + antiGemBinary)
+        byte[] bytes = antiGemBinary.bytes
+        String got = MessageDigest.getInstance('SHA-256').digest(bytes).encodeHex().toString()
+        if (got != antiGemBinarySha256) throw new GradleException('AntiGem bridge SHA-256 mismatch: ' + got)
+        for (String required : [
+                'LICENSE', 'UPSTREAM.md', 'NOTICE.txt', 'version.json',
+                'agy_ide_bridge/go.mod', 'agy_ide_bridge/main.go',
+                'agy_ide_bridge/pkg/buildinfo/version.json',
+                'agy_ide_bridge/pkg/security/security.go']) {
+            if (!new File(antiGemSource, required).isFile()) throw new GradleException('AntiGem corresponding source is missing: ' + required)
+        }
+        if (!rootProject.file('scripts/build-antigem-opencode-android.sh').isFile()) {
+            throw new GradleException('Reproducible AntiGem bridge build script is missing.')
+        }
+        logger.lifecycle("Verified AntiGem OpenCode bridge ${antiGemBinarySha256} (${bytes.length} bytes)")
+    }
+}
+
+tasks.register('buildAntiGemOpenCodeGplArchive', Zip) {
+    group = 'distribution'
+    description = 'Builds the GPL corresponding-source archive for the bundled AntiGem OpenCode bridge.'
+    dependsOn('verifyAntiGemOpenCodeBridge')
+    from(antiGemSource) { into 'third_party/antigem-opencode' }
+    from(rootProject.file('scripts/build-antigem-opencode-android.sh')) { into 'scripts' }
+    from(rootProject.file('app/src/main/java/com/codespace/android/AndroidAntiGemOpenCodeBridge.kt')) { into 'codespace-integration/app/src/main/java/com/codespace/android' }
+    from(rootProject.file('app/src/main/java/com/codespace/android/AndroidOpenCodeRuntime.kt')) { into 'codespace-integration/app/src/main/java/com/codespace/android' }
+    from(rootProject.file('app/src/main/java/com/codespace/android/AndroidOpenCodeWorkspace.kt')) { into 'codespace-integration/app/src/main/java/com/codespace/android' }
+    from(rootProject.file('app/src/main/java/com/codespace/android/MainActivity.kt')) { into 'codespace-integration/app/src/main/java/com/codespace/android' }
+    from(rootProject.file('app/src/main/java/com/codespace/android/NativePty.kt')) { into 'codespace-integration/app/src/main/java/com/codespace/android' }
+    from(rootProject.file('app/src/main/cpp/native-pty.cpp')) { into 'codespace-integration/app/src/main/cpp' }
+    from(rootProject.file('codespace-core-3.18.4/src-js/03-bridge-client.js')) { into 'codespace-integration/codespace-core-3.18.4/src-js' }
+    from(rootProject.file('codespace-core-3.18.4/src-js/08-tools.js')) { into 'codespace-integration/codespace-core-3.18.4/src-js' }
+    from(rootProject.file('codespace-core-3.18.4/src-js/09-browser-bridge.js')) { into 'codespace-integration/codespace-core-3.18.4/src-js' }
+    from(rootProject.file('codespace-core-3.18.4/src-js/17-terminal.js')) { into 'codespace-integration/codespace-core-3.18.4/src-js' }
+    from(rootProject.file('codespace-core-3.18.4/src-js/29-antigem-native.js')) { into 'codespace-integration/codespace-core-3.18.4/src-js' }
+    from(rootProject.file('codespace-core-3.18.4/src-js/30-antigem-phase12-engine.js')) { into 'codespace-integration/codespace-core-3.18.4/src-js' }
+    from(rootProject.file('codespace-core-3.18.4/src-js/19-activitybar-composer.js')) { into 'codespace-integration/codespace-core-3.18.4/src-js' }
+    from(rootProject.file('ANTIGEM-CODESPACE-CAPABILITY-MATRIX.md')) { into 'phase11-docs' }
+    from(rootProject.file('ANTIGEM-PHASE12-ARCHITECTURE.md')) { into 'phase12-docs' }
+    from(rootProject.file('ANTIGEM-PHASE12-IMPLEMENTATION-REPORT.md')) { into 'phase12-docs' }
+    from(rootProject.file('ANTIGEM-PHASE12-TEST-REPORT.md')) { into 'phase12-docs' }
+    from(rootProject.file('ANTIGEM-PHASE13-CAPABILITY-PARITY-MATRIX.md')) { into 'phase13-docs' }
+    from(rootProject.file('ANTIGEM-PHASE13-IMPLEMENTATION-REPORT.md')) { into 'phase13-docs' }
+    from(rootProject.file('ANTIGEM-PHASE13-TEST-REPORT.md')) { into 'phase13-docs' }
+    from(rootProject.file('ANTIGEM-PHASE13-DEVICE-TEST-CHECKLIST.md')) { into 'phase13-docs' }
+    from(rootProject.file('ANTIGEM-PHASE14-DEVICE-TEST-REPORT.md')) { into 'phase14-docs' }
+    from(rootProject.file('ANTIGEM-PHASE14-CAPABILITY-PARITY-MATRIX.md')) { into 'phase14-docs' }
+    from(rootProject.file('ANTIGEM-PHASE14-IMPLEMENTATION-REPORT.md')) { into 'phase14-docs' }
+    from(rootProject.file('ANTIGEM-PHASE14-SECURITY-REPORT.md')) { into 'phase14-docs' }
+    from(rootProject.file('ANTIGEM-PHASE14-TEST-REPORT.md')) { into 'phase14-docs' }
+    from(rootProject.file('ANTIGEM-PHASE15-APP-INTEGRATION-REPORT.md')) { into 'phase15-docs' }
+    from(rootProject.file('ANTIGEM-PHASE15-DEVICE-TEST-REPORT.md')) { into 'phase15-docs' }
+    from(rootProject.file('ANTIGEM-PHASE15-CAPABILITY-PARITY-MATRIX.md')) { into 'phase15-docs' }
+    from(rootProject.file('ANTIGEM-PHASE15-SECURITY-REPORT.md')) { into 'phase15-docs' }
+    from(rootProject.file('ANTIGEM-PHASE15-TEST-REPORT.md')) { into 'phase15-docs' }
+    from(rootProject.file('ANTIGEM-PHASE15-MANUAL-ACCEPTANCE-CHECKLIST.md')) { into 'phase15-docs' }
+    from(rootProject.file('ANTIGEM-PHASE16-DEVICE-ACCEPTANCE-REPORT.md')) { into 'phase16-docs' }
+    from(rootProject.file('ANTIGEM-PHASE16-TEST-REPORT.md')) { into 'phase16-docs' }
+    from(rootProject.file('ANTIGEM-PHASE16-SECURITY-REPORT.md')) { into 'phase16-docs' }
+    from(rootProject.file('ANTIGEM-PHASE16-CAPABILITY-PARITY-MATRIX.md')) { into 'phase16-docs' }
+    from(rootProject.file('ANTIGEM-PHASE16-REMAINING-ISSUES.md')) { into 'phase16-docs' }
+    from(rootProject.file('ANTIGEM-PHASE16-MANUAL-TEST-CHECKLIST.md')) { into 'phase16-docs' }
+    from(rootProject.file('ANTIGEM-PHASE17-IMPLEMENTATION-REPORT.md')) { into 'phase17-docs' }
+    from(rootProject.file('ANTIGEM-PHASE17-TEST-REPORT.md')) { into 'phase17-docs' }
+    from(rootProject.file('ANTIGEM-PHASE17-SECURITY-REPORT.md')) { into 'phase17-docs' }
+    from(rootProject.file('ANTIGEM-PHASE18-IMPLEMENTATION-REPORT.md')) { into 'phase18-docs' }
+    from(rootProject.file('ANTIGEM-PHASE18-TEST-REPORT.md')) { into 'phase18-docs' }
+    from(rootProject.file('ANTIGEM-PHASE18-SECURITY-REPORT.md')) { into 'phase18-docs' }
+    from(rootProject.file('ANTIGEM-PHASE19-DEVICE-TEST-REPORT.md')) { into 'phase19-docs' }
+    from(rootProject.file('ANTIGEM-PHASE19-PORT-18764-DIAGNOSTIC.md')) { into 'phase19-docs' }
+    from(rootProject.file('ANTIGEM-PHASE19-RUNTIME-IDENTITY-REPORT.md')) { into 'phase19-docs' }
+    from(rootProject.file('ANTIGEM-PHASE19-DEV-TOOLS-TEST-REPORT.md')) { into 'phase19-docs' }
+    from(rootProject.file('ANTIGEM-PHASE19-SECURITY-REPORT.md')) { into 'phase19-docs' }
+    from(rootProject.file('ANTIGEM-PHASE19-MANUAL-ACCEPTANCE-RESULTS.md')) { into 'phase19-docs' }
+    from(rootProject.file('ANTIGEM-PHASE19-REMAINING-ISSUES.md')) { into 'phase19-docs' }
+    from(rootProject.file('ANTIGEM-PHASE19-TEST-REPORT.md')) { into 'phase19-docs' }
+    from(rootProject.file('ANTIGEM-PHASE20-OPENCODE-VERSION-AUDIT.md')) { into 'phase20-docs' }
+    from(rootProject.file('ANTIGEM-PHASE20-FREE-MODEL-DIAGNOSTIC.md')) { into 'phase20-docs' }
+    from(rootProject.file('ANTIGEM-PHASE20-AUTHENTICATION-REPORT.md')) { into 'phase20-docs' }
+    from(rootProject.file('ANTIGEM-PHASE20-AUTH-ARCHITECTURE-REPORT.md')) { into 'phase20-docs' }
+    from(rootProject.file('ANTIGEM-PHASE20-NATIVE-AUTH-REPORT.md')) { into 'phase20-docs' }
+    from(rootProject.file('ANTIGEM-PHASE20-FREE-MODEL-TEST-REPORT.md')) { into 'phase20-docs' }
+    from(rootProject.file('ANTIGEM-PHASE20-SECURITY-REPORT.md')) { into 'phase20-docs' }
+    from(rootProject.file('ANTIGEM-PHASE20-IMPLEMENTATION-REPORT.md')) { into 'phase20-docs' }
+    from(rootProject.file('ANTIGEM-PHASE20-TEST-REPORT.md')) { into 'phase20-docs' }
+    from(rootProject.file('ANTIGEM-PHASE20-REMAINING-ISSUES.md')) { into 'phase20-docs' }
+    from(rootProject.file('ANTIGEM-PHASE21-ROOT-CAUSE-REPORT.md')) { into 'phase21-docs' }
+    from(rootProject.file('ANTIGEM-PHASE21-AUTH-VALIDATION-REPORT.md')) { into 'phase21-docs' }
+    from(rootProject.file('ANTIGEM-PHASE21-REAL-INFERENCE-REPORT.md')) { into 'phase21-docs' }
+    from(rootProject.file('ANTIGEM-PHASE21-STREAMING-REPORT.md')) { into 'phase21-docs' }
+    from(rootProject.file('ANTIGEM-PHASE21-SECURITY-REPORT.md')) { into 'phase21-docs' }
+    from(rootProject.file('ANTIGEM-PHASE21-TEST-REPORT.md')) { into 'phase21-docs' }
+    from(rootProject.file('ANTIGEM-PHASE21-DEVICE-CHECKLIST.md')) { into 'phase21-docs' }
+    from(rootProject.file('ANTIGEM-PHASE22-LINUX-AUDIT.md')) { into 'phase22-docs' }
+    from(rootProject.file('ANTIGEM-PHASE22-CAPABILITY-MATRIX.md')) { into 'phase22-docs' }
+    from(rootProject.file('ANTIGEM-PHASE22-ARCHITECTURE-DECISION.md')) { into 'phase22-docs' }
+    from(rootProject.file('ANTIGEM-PHASE22-INSTALLATION-REPORT.md')) { into 'phase22-docs' }
+    from(rootProject.file('ANTIGEM-PHASE22-SECURITY-REPORT.md')) { into 'phase22-docs' }
+    from(rootProject.file('ANTIGEM-PHASE22-TEST-REPORT.md')) { into 'phase22-docs' }
+    from(rootProject.file('ANTIGEM-PHASE22-DEVICE-CHECKLIST.md')) { into 'phase22-docs' }
+    from(rootProject.file('ANTIGEM-PHASE23-ARCHITECTURE-AUDIT.md')) { into 'phase23-docs' }
+    from(rootProject.file('ANTIGEM-PHASE23-RUNTIME-MATRIX.md')) { into 'phase23-docs' }
+    from(rootProject.file('ANTIGEM-PHASE23-EXECUTION-REPORT.md')) { into 'phase23-docs' }
+    from(rootProject.file('ANTIGEM-PHASE23-FILESYSTEM-REPORT.md')) { into 'phase23-docs' }
+    from(rootProject.file('ANTIGEM-PHASE23-PROCESS-REPORT.md')) { into 'phase23-docs' }
+    from(rootProject.file('ANTIGEM-PHASE23-SECURITY-REPORT.md')) { into 'phase23-docs' }
+    from(rootProject.file('ANTIGEM-PHASE23-APP-VALIDATION-REPORT.md')) { into 'phase23-docs' }
+    from(rootProject.file('ANTIGEM-PHASE23-TEST-REPORT.md')) { into 'phase23-docs' }
+    from(rootProject.file('ANTIGEM-PHASE23-DEVICE-CHECKLIST.md')) { into 'phase23-docs' }
+    from(rootProject.file('ANTIGEM-PHASE24-APP-AUDIT.md')) { into 'phase24-docs' }
+    from(rootProject.file('ANTIGEM-PHASE24-CHAT-EXECUTION-REPORT.md')) { into 'phase24-docs' }
+    from(rootProject.file('ANTIGEM-PHASE24-PERMISSION-REPORT.md')) { into 'phase24-docs' }
+    from(rootProject.file('ANTIGEM-PHASE24-STREAMING-REPORT.md')) { into 'phase24-docs' }
+    from(rootProject.file('ANTIGEM-PHASE24-CANCELLATION-REPORT.md')) { into 'phase24-docs' }
+    from(rootProject.file('ANTIGEM-PHASE24-SESSION-ISOLATION-REPORT.md')) { into 'phase24-docs' }
+    from(rootProject.file('ANTIGEM-PHASE24-SAF-REPORT.md')) { into 'phase24-docs' }
+    from(rootProject.file('ANTIGEM-PHASE24-RESTART-RECOVERY-REPORT.md')) { into 'phase24-docs' }
+    from(rootProject.file('ANTIGEM-PHASE24-DEVICE-TEST-RECORD.md')) { into 'phase24-docs' }
+    from(rootProject.file('ANTIGEM-PHASE24-TEST-REPORT.md')) { into 'phase24-docs' }
+    from(rootProject.file('ANTIGEM-PHASE25-IMPLEMENTATION-REPORT.md')) { into 'phase25-docs' }
+    from(rootProject.file('codespace-core-3.18.4/tests/antigem-phase25-saf-safety.test.js')) { into 'phase25-tests' }
+    archiveFileName = 'CodeSpace-AntiGem-Phase25-GPL-source.zip'
+    destinationDirectory = layout.buildDirectory.dir('gpl')
+}
+
+tasks.named('preBuild').configure { dependsOn('verifyAntiGemOpenCodeBridge') }

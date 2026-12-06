@@ -1,0 +1,22 @@
+AntiGem OpenCode bridge — third-party notice
+=============================================
+
+The software in third_party/antigem-opencode/agy_ide_bridge/ and
+third_party/antigem-opencode/upstream-android-client/ comes from the AntiGem
+project by Santoshkurmi (https://github.com/Santoshkurmi/antigem), pinned at
+commit 3cd7110bc25ecb3e7479f7f17800de6fc9cf0eed.
+
+It is licensed under the GNU General Public License, version 3. The complete
+license text is included as LICENSE. The corresponding source for the bundled
+Android ARM64 binary is included alongside this notice.
+
+CodeSpace modifications are limited to:
+  - build-time version.json copy (upstream's own Gradle build step),
+  - an Android-side supervisor/client and WebView routes,
+  - a reproducible build script with an Android seccomp workaround for the
+    Go toolchain.
+No AntiGem Go source file was modified.
+
+The AntiGem bridge uses a dynamically generated 12-character bridge token in
+the header name x-ag<token>_9qx. The token is persisted in CodeSpace private
+preferences and is never logged or embedded in this archive.

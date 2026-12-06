@@ -1,0 +1,85 @@
+/* 3.20.0 persistent chat workspace
+   One column: compact menu row, one tab strip (Chat is the permanent first tab), the active
+   workspace, and the single chat composer, which stays visible on every tab. */
+:root{--tb-h:0px;--tool-h:0px}
+
+/* ---------- grid: menu row / workspace / status ---------- */
+#app{grid-template-columns:48px var(--sidew,264px) 6px minmax(0,1fr);grid-template-rows:auto minmax(0,1fr) auto}
+#menubar{grid-column:1/-1;grid-row:1}
+#activity,#side,#sideSplit,#chatPane{grid-row:2}
+#activity{grid-column:1}
+#side{grid-column:2}
+#sideSplit{grid-column:3}
+#chatPane{grid-column:4}
+#statusbar{grid-column:1/-1;grid-row:3}
+
+/* menu row also carries the bridge dot and settings (formerly a separate title bar) */
+#menubar .mb-right{order:99;margin-left:auto;align-self:center;display:flex;align-items:center;gap:4px;flex:none;position:sticky;right:0;padding:0 2px 0 8px;background:var(--menu-bg)}
+
+/* ---------- chat pane = tab strip + stage + composer ---------- */
+#chatPane{display:flex;flex-direction:column;min-width:0;min-height:0;max-height:none;overflow:hidden;border-left:0;background:var(--bg)}
+#wsbar{flex:none;display:flex;align-items:stretch;min-height:32px;background:var(--tabbg);border-bottom:1px solid var(--line)}
+#wsbar #tabs{flex:1 1 auto;min-width:0;min-height:0;border-bottom:0;background:transparent;scrollbar-width:none;overscroll-behavior-x:contain}
+#wsbar #tabs::-webkit-scrollbar{display:none}
+#wsbar #planBtn{align-self:center;flex:none;margin:0 6px}
+#wsbar #planBtn[hidden]{display:none}
+#wsbar .tab{flex:none;max-width:168px;min-height:32px;padding:0 6px 0 10px;gap:6px;font-size:12px}
+#wsbar .tab .tlabel{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#wsbar .tab.tab-chat{padding-right:12px}
+#wsbar .tab.tab-chat .x{display:none}
+#wsbar .tab:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+
+/* activity / status dot in each tab */
+.tstat{display:none;flex:none;width:8px;height:8px;border-radius:50%;box-sizing:border-box}
+.tstat[data-s="run"]{display:inline-block;width:10px;height:10px;border:2px solid var(--accent);border-top-color:transparent;animation:tstatspin .8s linear infinite}
+.tstat[data-s="ok"]{display:inline-block;background:var(--ok,#2ea043)}
+.tstat[data-s="err"]{display:inline-block;background:var(--err,#e5484d)}
+@keyframes tstatspin{to{transform:rotate(360deg)}}
+@media(prefers-reduced-motion:reduce){.tstat[data-s="run"]{animation:none;border-top-color:var(--accent)}}
+
+/* ---------- stage: exactly one of chat / tool workspace / terminal is shown; the rest stay mounted ---------- */
+#chat{flex:1 1 0;min-height:0;padding-bottom:14px;scroll-padding-bottom:14px}
+#work{flex:1 1 0;min-height:0;min-width:0;display:flex;flex-direction:column}
+#termPanel{flex:1 1 0;min-height:0;height:auto;border-top:0}
+#termDrag{display:none}
+.ws-off{display:none!important}
+#split{display:none}
+
+/* wide screens: keep the conversation a readable width, composer aligned with it */
+@media(min-width:1100px){
+  #chat{padding-left:max(14px,calc((100% - 980px)/2));padding-right:max(14px,calc((100% - 980px)/2))}
+  #composer{width:min(100%,980px);margin-left:auto;margin-right:auto}
+}
+
+/* ---------- compact composer on tool tabs: [+] [add tab context] message … send/stop ---------- */
+#app[data-ws="tool"] #composer .crow-top,
+#app[data-ws="term"] #composer .crow-top{display:none}
+#app[data-ws="tool"] #composer .crow-bot>:not(#attachBtn):not(#ctxImportBtn):not(.sp),
+#app[data-ws="term"] #composer .crow-bot>:not(#attachBtn):not(#ctxImportBtn):not(.sp){display:none}
+#ctxImportBtn{display:inline-grid;place-items:center;width:22px;height:22px;min-width:22px;padding:0;border-radius:7px}
+#ctxImportBtn[hidden]{display:none}
+#ctxImportBtn svg{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+
+/* ---------- browser panel: single navigation row (tab strip above replaces the fake Chrome tab bar) ---------- */
+#bp{padding:0}
+#bp .chrome-ui{border-radius:0;border-left:0;border-right:0;border-top:0}
+
+/* ---------- review dialog for imported tab context ---------- */
+.ctx-review{width:min(94vw,560px);max-height:88dvh;padding:14px;border:1px solid var(--line);border-radius:12px;background:var(--bg);color:var(--ink)}
+.ctx-review::backdrop{background:rgba(0,0,0,.45)}
+.ctx-review h2{margin:0 0 4px;font-size:15px}
+.ctx-review textarea{width:100%;box-sizing:border-box;min-height:160px;max-height:50dvh;resize:vertical;font:12px/1.45 ui-monospace,Menlo,Consolas,monospace}
+.ctx-review .actions{display:flex;align-items:center;gap:8px;margin-top:10px}
+.ctx-review .hint[hidden]{display:none}
+.ctx-review #ctxReviewWarn{color:var(--err,#e5484d)}
+
+/* ---------- phones and narrow windows ---------- */
+@media(max-width:900px){
+  #app{display:flex;flex-direction:column}
+  #menubar,#statusbar{flex:none}
+  #chatPane{flex:1 1 auto;min-height:0;margin-top:0;border-top:0}
+  #side{top:calc(env(safe-area-inset-top,0px) + var(--mb-h));bottom:var(--sb-h)}
+  #chat{padding:10px 10px 12px}
+  #wsbar .tab{max-width:132px}
+}
+@media(pointer:coarse){#chatPane{max-height:none}}

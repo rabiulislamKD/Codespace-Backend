@@ -1,0 +1,120 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedOwner(uid) {
+      return request.auth != null && request.auth.uid == uid;
+    }
+
+    // A user's apps can see only that user's pending pairing requests.
+    match /users/{uid}/pairingRequests/{requestId} {
+      allow get, list: if signedOwner(uid);
+
+      allow create: if signedOwner(uid)
+        && request.resource.data.keys().hasOnly([
+          'uid', 'requestId', 'pairCode', 'deviceId', 'deviceName',
+          'platform', 'appVersion', 'status', 'createdAt', 'expiresAt'
+        ])
+        && request.resource.data.uid == uid
+        && request.resource.data.requestId == requestId
+        && request.resource.data.platform == 'android'
+        && request.resource.data.status == 'pending'
+        && request.resource.data.pairCode is string
+        && request.resource.data.pairCode.matches('^[A-HJ-NP-Z2-9]{8}$')
+        && request.resource.data.expiresAt is timestamp
+        && request.resource.data.expiresAt > request.time
+        && request.resource.data.expiresAt <= request.time + duration.value(11, 'm');
+
+      // Desktop explicitly approves/rejects; Android marks the approved request paired.
+      allow update: if signedOwner(uid)
+        && resource.data.uid == uid
+        && (
+          (resource.data.status == 'pending'
+            && (
+              request.resource.data.status == 'rejected'
+              || (request.resource.data.status == 'approved'
+                && resource.data.expiresAt is timestamp
+                && resource.data.expiresAt > request.time
+                && request.resource.data.approvedAt is timestamp
+                && request.resource.data.approvedByDeviceId is string)
+            )
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'status', 'approvedAt', 'approvedByDeviceId', 'rejectedAt'
+            ]))
+          ||
+          (resource.data.status == 'approved'
+            && request.resource.data.status == 'paired'
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'status', 'pairedAt'
+            ]))
+        );
+
+      allow delete: if signedOwner(uid)
+        && resource.data.status in ['pending', 'rejected', 'paired'];
+    }
+
+    // One owner-scoped pointer identifies the latest verified chat-history snapshot.
+    // Snapshot bytes live in Cloud Storage, not in Firestore documents (1 MiB document limit).
+    match /users/{uid}/chatHistory/{historyId} {
+      allow get, list: if signedOwner(uid);
+
+      allow create, update: if signedOwner(uid)
+        && historyId == 'current'
+        && request.resource.data.keys().hasOnly([
+          'schemaVersion', 'storagePath', 'updatedAt', 'snapshotUpdatedAtMs',
+          'updatedByDeviceId', 'sessionCount', 'uncompressedBytes',
+          'compressedBytes', 'sha256'
+        ])
+        && request.resource.data.schemaVersion == 1
+        && request.resource.data.storagePath.matches('^users/' + uid + '/chat-history/snapshots/[A-Za-z0-9_-]+\\.json\\.gz$')
+        && request.resource.data.updatedAt is timestamp
+        && request.resource.data.snapshotUpdatedAtMs is int
+        && request.resource.data.snapshotUpdatedAtMs > 0
+        && request.resource.data.updatedByDeviceId is string
+        && request.resource.data.updatedByDeviceId.size() <= 128
+        && request.resource.data.sessionCount is int
+        && request.resource.data.sessionCount >= 0
+        && request.resource.data.sessionCount <= 2000
+        && request.resource.data.uncompressedBytes is int
+        && request.resource.data.uncompressedBytes > 0
+        && request.resource.data.uncompressedBytes <= 12 * 1024 * 1024
+        && request.resource.data.compressedBytes is int
+        && request.resource.data.compressedBytes > 0
+        && request.resource.data.compressedBytes <= 10 * 1024 * 1024
+        && request.resource.data.sha256.matches('^[a-f0-9]{64}$');
+
+      allow delete: if signedOwner(uid) && historyId == 'current';
+    }
+
+    // Device records are private to the Firebase account that owns them.
+    match /users/{uid}/devices/{deviceId} {
+      allow get, list: if signedOwner(uid);
+
+      allow create: if signedOwner(uid)
+        && request.resource.data.uid == uid
+        && request.resource.data.deviceId == deviceId
+        && request.resource.data.platform in ['android', 'desktop']
+        && request.resource.data.status == 'active'
+        && (
+          request.resource.data.platform == 'desktop'
+          || (
+            request.resource.data.platform == 'android'
+            && request.resource.data.pairRequestId is string
+            && get(/databases/$(database)/documents/users/$(uid)/pairingRequests/$(request.resource.data.pairRequestId)).data.status == 'approved'
+          )
+        );
+
+      allow update: if signedOwner(uid)
+        && resource.data.uid == uid
+        && request.resource.data.uid == uid
+        && request.resource.data.deviceId == deviceId
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'pairRequestId', 'pairedAt', 'lastSeenAt', 'deviceName',
+          'appVersion', 'status', 'revokedAt'
+        ])
+        && request.resource.data.status in ['active', 'revoked'];
+
+      allow delete: if signedOwner(uid)
+        && resource.data.uid == uid;
+    }
+  }
+}

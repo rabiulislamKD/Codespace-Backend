@@ -1,0 +1,232 @@
+#!/system/bin/sh
+# CodeSpace Android APK builder. The helper and Gradle cache live in the app-private tools home;
+# project build outputs remain in the opened workspace so CodeSpace can inspect/package them.
+set -eu
+
+usage() {
+  cat <<'USAGE'
+CodeSpace Android APK builder
+Usage: sh "$CODESPACE_TOOLS_BIN/codespace-apk-build" [--check] [--project DIR] [--variant debug|release] [--module :app]
+
+--check             Detect project, Java, Gradle and Android SDK prerequisites without building.
+--project DIR       Gradle project directory relative to the workspace (default: current directory).
+                    The resolved directory must stay inside the workspace.
+--variant NAME      Build debug (default) or release APK for the selected Gradle module.
+--module PATH       Gradle module path, such as :app or :mobile:app (default :app).
+USAGE
+}
+
+check_only=0
+variant=debug
+module=:app
+project=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --check) check_only=1; shift ;;
+    --project)
+      [ "$#" -ge 2 ] || { echo "ERROR: --project requires a directory" >&2; exit 2; }
+      project=$2; shift 2 ;;
+    --variant)
+      [ "$#" -ge 2 ] || { echo "ERROR: --variant requires debug or release" >&2; exit 2; }
+      variant=$2; shift 2 ;;
+    --module)
+      [ "$#" -ge 2 ] || { echo "ERROR: --module requires a Gradle module path" >&2; exit 2; }
+      module=$2; shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "ERROR: Unsupported argument: $1" >&2; usage >&2; exit 2 ;;
+  esac
+done
+case "$variant" in debug|release) ;; *) echo "ERROR: variant must be debug or release" >&2; exit 2 ;; esac
+case "$module" in :[A-Za-z0-9_-]* ) ;; *) echo "ERROR: module must be a Gradle path such as :app" >&2; exit 2 ;; esac
+case "$module" in *[!A-Za-z0-9_:-]*|*::*|*:) echo "ERROR: invalid Gradle module path" >&2; exit 2 ;; esac
+
+workspace=$(pwd -P)
+if [ -z "$project" ]; then
+  project=$workspace
+else
+  case "$project" in
+    /*) ;;
+    *) project="$workspace/$project" ;;
+  esac
+  project=$(cd "$project" 2>/dev/null && pwd -P) || { echo "ERROR: project directory not found: $project" >&2; exit 3; }
+  case "$project" in
+    "$workspace"|"$workspace"/*) ;;
+    *) echo "ERROR: --project must stay inside the workspace" >&2; exit 3 ;;
+  esac
+fi
+if [ ! -f "$project/settings.gradle" ] && [ ! -f "$project/settings.gradle.kts" ] && [ ! -f "$project/build.gradle" ] && [ ! -f "$project/build.gradle.kts" ]; then
+  echo "ERROR: no Gradle project found in $project (settings.gradle[.kts] or build.gradle[.kts] missing)." >&2
+  exit 3
+fi
+
+tools_home=${CODESPACE_TOOLS_HOME:-}
+if [ -z "$tools_home" ] && [ -n "${CODESPACE_TOOLS_BIN:-}" ]; then tools_home=$(dirname "$CODESPACE_TOOLS_BIN"); fi
+if [ -z "$tools_home" ]; then
+  echo "ERROR: CodeSpace native tools home is not configured (CODESPACE_TOOLS_HOME is missing)." >&2
+  exit 4
+fi
+mkdir -p "$tools_home/gradle-cache" "$tools_home/android-user"
+export GRADLE_USER_HOME="$tools_home/gradle-cache"
+export ANDROID_USER_HOME="$tools_home/android-user"
+
+# A toolchain may be provisioned by the user into the app-private tools home or
+# into shared storage. Prefer the explicit environment override, then app-private,
+# then the shared CodeSpaceToolchain folder.
+toolchain_home=${CODESPACE_TOOLCHAIN_HOME:-}
+if [ -z "$toolchain_home" ]; then
+  for candidate in "$tools_home/toolchain" \
+      /storage/emulated/0/CodeSpaceToolchain \
+      /storage/emulated/0/Download/CodeSpaceToolchain \
+      /sdcard/CodeSpaceToolchain \
+      /sdcard/Download/CodeSpaceToolchain; do
+    if [ -d "$candidate" ]; then toolchain_home=$candidate; break; fi
+  done
+fi
+
+# Shared storage does not preserve Unix execute bits. Stage the toolchain into
+# the app-private tools home once so java/gradle/aapt2 can actually be executed.
+private_toolchain="$tools_home/toolchain"
+case "$toolchain_home" in
+  "$tools_home"/*) ;;
+  *)
+    if [ -n "$toolchain_home" ] && [ ! -x "$private_toolchain/jdk/bin/java" ]; then
+      echo "Provisioning CodeSpace toolchain into app-private tools home (first run only)..."
+      mkdir -p "$private_toolchain" || { echo "ERROR: could not create $private_toolchain" >&2; exit 4; }
+      cp -R "$toolchain_home"/. "$private_toolchain"/ || { echo "ERROR: could not copy toolchain from $toolchain_home" >&2; exit 4; }
+      # Shared storage drops execute bits; restore them on the private copy.
+      chmod -R a+rx "$private_toolchain" || true
+      toolchain_home=$private_toolchain
+    fi
+    ;;
+esac
+
+# Prefer a configured JDK, then the shared/app-private toolchain, then PATH.
+if [ -z "${JAVA_HOME:-}" ] || [ ! -x "$JAVA_HOME/bin/java" ] || [ ! -x "$JAVA_HOME/bin/javac" ]; then
+  for jhome in "$toolchain_home/jdk" "$tools_home/jdk"; do
+    [ -n "$jhome" ] || continue
+    if [ -x "$jhome/bin/java" ] && [ -x "$jhome/bin/javac" ]; then export JAVA_HOME="$jhome"; break; fi
+  done
+fi
+java_bin=""
+javac_bin=""
+if [ -n "${JAVA_HOME:-}" ] && [ -x "$JAVA_HOME/bin/java" ] && [ -x "$JAVA_HOME/bin/javac" ]; then
+  java_bin="$JAVA_HOME/bin/java"
+  javac_bin="$JAVA_HOME/bin/javac"
+elif command -v java >/dev/null 2>&1 && command -v javac >/dev/null 2>&1; then
+  java_bin=$(command -v java)
+  javac_bin=$(command -v javac)
+fi
+if [ -n "$java_bin" ]; then
+  PATH="$(dirname "$java_bin"):$PATH"
+  export PATH
+fi
+
+local_sdk=""
+if [ -f "$project/local.properties" ]; then
+  sdk_line=$(grep -m 1 '^sdk\.dir=' "$project/local.properties" 2>/dev/null || true)
+  if [ -n "$sdk_line" ]; then
+    local_sdk=$(printf '%s' "$sdk_line" | sed 's/^sdk\.dir=//; s/\\:/\:/g; s/\\\\/\\/g')
+  fi
+fi
+
+# Prefer the first SDK that actually has platforms and build-tools. A stale
+# local.properties must not hide a working CodeSpace toolchain SDK.
+sdk_root=""
+sdk_reported=""
+for candidate in "${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}" "$local_sdk" \
+    "$toolchain_home/android-sdk" "$tools_home/android-sdk" \
+    "$HOME/Android/Sdk" "$HOME/android-sdk"; do
+  [ -n "$candidate" ] || continue
+  [ -d "$candidate" ] || continue
+  [ -n "$sdk_reported" ] || sdk_reported=$candidate
+  if [ -d "$candidate/platforms" ] && [ -d "$candidate/build-tools" ]; then
+    sdk_root=$candidate
+    break
+  fi
+done
+[ -n "$sdk_root" ] || sdk_root=$sdk_reported
+if [ -n "$sdk_root" ]; then
+  export ANDROID_SDK_ROOT="$sdk_root"
+  export ANDROID_HOME="$sdk_root"
+fi
+
+gradle_kind=missing
+gradle_source="not found"
+gradle_bin=""
+if [ -f "$project/gradlew" ] && [ -f "$project/gradle/wrapper/gradle-wrapper.properties" ]; then
+  gradle_source="$project/gradlew (project Gradle wrapper)"
+  gradle_kind=wrapper
+else
+  for candidate in "$toolchain_home/gradle/bin/gradle" "$tools_home/gradle/bin/gradle"; do
+    [ -n "$candidate" ] || continue
+    if [ -f "$candidate" ]; then gradle_bin=$candidate; gradle_source=$candidate; gradle_kind=system; break; fi
+  done
+  if [ -z "$gradle_bin" ] && command -v gradle >/dev/null 2>&1; then
+    gradle_bin=$(command -v gradle)
+    gradle_source=$gradle_bin
+    gradle_kind=system
+  fi
+fi
+if [ -n "$gradle_bin" ]; then
+  PATH="$(dirname "$gradle_bin"):$PATH"
+  export PATH
+fi
+
+sdk_platform="missing"
+sdk_build_tools="missing"
+if [ -n "$sdk_root" ] && [ -d "$sdk_root/platforms" ]; then
+  for candidate in "$sdk_root"/platforms/android-*; do
+    [ -d "$candidate" ] && [ -f "$candidate/android.jar" ] && sdk_platform="$candidate" && break
+  done
+fi
+if [ -n "$sdk_root" ] && [ -d "$sdk_root/build-tools" ]; then
+  for candidate in "$sdk_root"/build-tools/*; do
+    [ -d "$candidate" ] && { [ -x "$candidate/aapt" ] || [ -x "$candidate/aapt2" ]; } && sdk_build_tools="$candidate" && break
+  done
+fi
+
+printf '%s\n' "CodeSpace APK build preflight" "Project: $project" "Toolchain: ${toolchain_home:-not found}" \
+  "Gradle: $gradle_source" "Java: ${java_bin:-not found}" "Java compiler: ${javac_bin:-not found}" \
+  "Android SDK: ${sdk_root:-not found}" "Android platform: $sdk_platform" "Android build-tools: $sdk_build_tools" \
+  "Native tools home: $tools_home"
+if [ "$check_only" -eq 1 ]; then
+  if [ "$gradle_kind" = missing ] || [ -z "$java_bin" ] || [ -z "$javac_bin" ] || [ "$sdk_platform" = missing ] || [ "$sdk_build_tools" = missing ]; then
+    echo "RESULT: NOT READY — place a JDK (java + javac), Gradle wrapper/Gradle, and Android SDK platform/build-tools under CODESPACE_TOOLCHAIN_HOME or shared CodeSpaceToolchain."
+    exit 10
+  fi
+  echo "RESULT: READY — the required project build prerequisites were detected."
+  exit 0
+fi
+
+missing=""
+[ -n "$java_bin" ] && [ -n "$javac_bin" ] || missing="$missing JDK(java+javac)"
+[ "$gradle_kind" != missing ] || missing="$missing Gradle-wrapper-or-Gradle"
+[ "$sdk_platform" != missing ] || missing="$missing Android-SDK-platform"
+[ "$sdk_build_tools" != missing ] || missing="$missing Android-build-tools"
+if [ -n "$missing" ]; then
+  echo "ERROR: APK build prerequisites are missing:$missing" >&2
+  echo "Run with --check for details. Install a toolchain under CODESPACE_TOOLCHAIN_HOME or shared CodeSpaceToolchain." >&2
+  exit 10
+fi
+
+case "$variant" in debug) cap=Debug ;; release) cap=Release ;; esac
+task="${module}:assemble${cap}"
+echo "Starting Gradle task: $task"
+echo "Gradle and Android user caches are stored in CodeSpace native tools home."
+if [ "$gradle_kind" = wrapper ]; then
+  sh "$project/gradlew" --no-daemon "$task"
+else
+  sh "$gradle_bin" --no-daemon "$task"
+fi
+
+module_dir=$(printf '%s' "${module#:}" | sed 's/:/\//g')
+found=0
+for apk in "$project"/"$module_dir"/build/outputs/apk/"$variant"/*.apk "$project"/build/outputs/apk/"$variant"/*.apk; do
+  [ -f "$apk" ] || continue
+  printf 'APK: %s\n' "$apk"
+  found=1
+done
+if [ "$found" -eq 0 ]; then
+  echo "Gradle completed, but no APK was found in the standard build/outputs/apk/$variant folders. Check the module's custom output configuration." >&2
+  exit 11
+fi

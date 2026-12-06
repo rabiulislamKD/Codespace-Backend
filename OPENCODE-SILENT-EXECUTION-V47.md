@@ -22,8 +22,10 @@ Without `--standalone`, this CLI tries to attach to a **managed background servi
 service cannot be reached/started the CLI exits or stalls while stdout stays empty — exactly the
 reported "starts, writes start marker, zero-byte stdout/stderr for minutes" symptom.
 
-**Fix:** both the run command and the model-discovery command now use `--standalone` (private
-server per invocation).
+**Fix:** MCP-enabled chat runs use `--standalone` (private server per invocation) so the per-run
+`OPENCODE_CONFIG` overlay and `CODESPACE_MCP_TOKEN` are guaranteed to reach the MCP client process.
+Model discovery deliberately remains on the shared native Termux command because it has no per-run
+MCP endpoint and should preserve the user’s normal Termux configuration.
 
 A second end-to-end check used the **exact v47 launcher shape** (background subshell + `exec env`
 + two-PID atomic marker + `wait` + exit file) with the real binary:
@@ -87,8 +89,8 @@ the original provider error.
 1. `app/build.gradle` — v47 version metadata.
 2. `app/src/main/java/com/codespace/android/AndroidOpenCodeRuntime.kt` — process tracking,
    atomic two-PID marker, real child exit, timing, watchdog, verified cancellation, safe probes.
-3. `app/src/main/java/com/codespace/android/MainActivity.kt` — `--standalone` for run and models,
-   `env` command prefix, `/opencode/run/watchdog`, new cancel response, watchdog restore.
+3. `app/src/main/java/com/codespace/android/MainActivity.kt` — `--standalone` for MCP-enabled chat runs;
+   model discovery remains shared, plus `env` command prefix, `/opencode/run/watchdog`, verified cancel, watchdog restore.
 4. `codespace-core-3.18.4/src-js/19-activitybar-composer.js` — original-error locking, explicit
    free-quota message, diagnosis plumbing, exit-125 explanation.
 5. `codespace-core-3.18.4/js/app.js` — rebuilt desktop bundle.
@@ -135,3 +137,14 @@ to confirm the fix. See `DEVICE-VERIFICATION-V47.md`.
 
 Diagnostics keep the exact `[OPENCODE_EXEC_V44]` prefix and never log prompts, API keys, auth
 headers or tokens. The previously exposed GitHub PAT and OpenCode keys still require rotation.
+
+
+## 7. MCP server-mode contract (clarified in v48)
+
+- `opencode run --standalone --format json` is intentional for CodeSpace chat while the per-run
+  CodeSpace MCP gateway is enabled. Each run receives a temporary `OPENCODE_CONFIG` overlay and
+  `CODESPACE_MCP_TOKEN`; the shared OpenCode background server is not guaranteed to inherit either.
+- `opencode models` remains a normal shared-server/native Termux invocation. Model discovery does not
+  require the temporary MCP gateway and must not be forced into standalone mode.
+- Do not remove `--standalone` from MCP-enabled chat unless the MCP design is changed to a stable,
+  independently managed endpoint/configuration with explicit credential and lifecycle ownership.

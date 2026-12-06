@@ -1,0 +1,44 @@
+Patched source for CodeSpace Android 3.19.1 (v47.7 Audit Fixes)
+
+This archive contains the source tree used to build app-debug.apk on-device.
+Excluded: Gradle caches (.gradle/.kotlin), app/build outputs, and the downloaded
+Gradle distribution.
+
+Build output already produced:
+  app/build/outputs/apk/debug/app-debug.apk
+
+On-device build command used:
+  ANDROID_NDK_HOME=<android-sdk>/ndk/29.0.14033849 \
+    /path/to/gradle-8.9/bin/gradle :app:assembleDebug --no-daemon --stacktrace
+
+Changes made from the original source ZIP:
+  1. app/build.gradle: Firebase BOM pinned to 32.7.0 so firebase artifacts use
+     Kotlin metadata <= 1.9, compatible with Kotlin 2.0.21. BOM 35.2.0 required
+     Kotlin 2.4 metadata and made compilation fail/stall on this device.
+  2. build.gradle: Kotlin Android plugin kept at 2.0.21.
+  3. gradle.properties: Gradle heap 1536m, Kotlin daemon 1024m, workers.max=2,
+     and android.aapt2FromMavenOverride pointing at the ARM64 aapt2 shipped by
+     AndroidIDE (the Maven aapt2 binary is x86_64 and cannot run on ARM64).
+  4. local.properties: generated for sdk.dir/ndk.dir on this device. Edit these
+     paths if building on another machine.
+  5. scripts/build-bash-android.sh: host-side Bash generators use clang with
+     -Wno-implicit-function-declaration / -Wno-deprecated-non-prototype because
+     gcc is unavailable in this on-device shell.
+  6. app/src/main/java/com/codespace/android/MainActivity.kt: replaced invalid
+     WebView.customSelectionActionModeCallback assignment with a
+     SelectionActionWebView subclass that adds an "Attach to chat" action.
+  7. Android APK builder fix: runtime_capabilities no longer hardcodes PARTIAL;
+     it detects a real JDK/Gradle/Android SDK toolchain. The bundled helper now
+     finds a toolchain via CODESPACE_TOOLCHAIN_HOME, <tools>/toolchain or shared
+     CodeSpaceToolchain, stages it into app-private storage with executable bits,
+     validates SDK candidates instead of trusting a stale local.properties,
+     exports JAVA_HOME/ANDROID_HOME/PATH, and supports --project.
+  8. Agent prompt/tool descriptions updated so the AI checks android_apk_build
+     with check_only=true and does not claim builds are impossible when the
+     workspace is merely empty.
+
+Companion toolchain (provisioned separately in shared storage):
+  /storage/emulated/0/Download/CodeSpaceToolchain
+    jdk/ (OpenJDK 17), gradle/ (Gradle 8.9), android-sdk/ (platform 35 + build-tools 35.0.1)
+
+Note: no Gradle wrapper is included; Gradle 8.9 is in the companion toolchain.

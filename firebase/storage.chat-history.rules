@@ -1,0 +1,27 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    // Private, per-account chat history snapshots. No public access.
+    match /users/{uid}/chat-history/snapshots/{fileName} {
+      function signedOwner() {
+        return request.auth != null && request.auth.uid == uid;
+      }
+
+      allow read: if signedOwner()
+        && fileName.matches('^[A-Za-z0-9_-]+\\.json\\.gz$');
+
+      // Delete is allowed only to the owning UID. Uploads/overwrites must be bounded,
+      // gzip-compressed, and carry the expected integrity metadata.
+      allow write: if signedOwner()
+        && fileName.matches('^[A-Za-z0-9_-]+\\.json\\.gz$')
+        && (request.resource == null || (
+          request.resource.size > 0
+          && request.resource.size <= 10 * 1024 * 1024
+          && request.resource.contentType == 'application/gzip'
+          && request.resource.metadata.uid == uid
+          && request.resource.metadata.schemaVersion == '1'
+          && request.resource.metadata.sha256.matches('^[a-f0-9]{64}$')
+        ));
+    }
+  }
+}
