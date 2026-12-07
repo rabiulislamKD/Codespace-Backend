@@ -5187,7 +5187,20 @@ const server = http.createServer(async (req, res) => {
   const localHost = /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i.test(req.headers.host || '');
   const publicHost = (!!PUBLIC_HOST && hostOnly(req.headers.host) === hostOnly(PUBLIC_HOST))
     || isCodespaceForwardedHost(req.headers.host);
-  if (!localHost && !publicHost) return send(res, 403, { error: 'Bad host header' });
+  if (!localHost && !publicHost) {
+    // Log bounded proxy-routing metadata only; never log authorization, cookies, tokens, or bodies.
+    const safeHostValue = value => String(value || '').replace(/[\\r\\n\\t]/g, ' ').slice(0, 255);
+    const forwarded = safeHostValue(req.headers.forwarded);
+    const forwardedHostMatch = forwarded.match(/(?:^|[;,])\\s*host=(?:"([^"]*)"|([^;,\\s]+))/i);
+    console.warn('[bridge] rejected Host header', JSON.stringify({
+      receivedHost: safeHostValue(req.headers.host),
+      expectedPublicHost: safeHostValue(PUBLIC_HOST),
+      xForwardedHost: safeHostValue(req.headers['x-forwarded-host']),
+      forwardedHost: forwardedHostMatch ? (forwardedHostMatch[1] || forwardedHostMatch[2] || '') : '',
+      xForwardedProto: safeHostValue(req.headers['x-forwarded-proto'])
+    }));
+    return send(res, 403, { error: 'Bad host header' });
+  }
   // Public health check for Render/Docker. Deliberately leaks no paths, tokens, or workspace data.
   if (req.method === 'GET' && new URL(req.url || '/', 'http://127.0.0.1').pathname === '/healthz') return send(res, 200, { ok: true, service: 'codespace-agent' });
   // 3.13.5: the Browser panel's Proxy mode. Runs before auth: iframe navigations carry no token,
