@@ -54,6 +54,14 @@ const TOKEN = String(flag('token', '') || process.env.CODESPACE_API_TOKEN || '')
 /* Hosted deployments (Render, Docker, a VPS) must accept their public Host header. Render sets
    RENDER_EXTERNAL_HOSTNAME automatically; other hosts can set CODESPACE_PUBLIC_HOST. */
 const PUBLIC_HOST = String(process.env.CODESPACE_PUBLIC_HOST || process.env.RENDER_EXTERNAL_HOSTNAME || '').trim().replace(/^https?:\/\//i, '').replace(/\/.*$/, '');
+/* Additional exact hostnames for providers whose edge proxy reaches the app through
+   its allocated node hostname. Comma-separated; never trust arbitrary forwarded headers. */
+const normalizeRequestHost = value => String(value || '').trim().toLowerCase()
+  .replace(/^https?:\/\//i, '').replace(/\/.*$/, '').replace(/:\d+$/, '');
+const ALLOWED_REQUEST_HOSTS = new Set([
+  PUBLIC_HOST,
+  ...String(process.env.CODESPACE_ALLOWED_HOSTS || '').split(',')
+].map(normalizeRequestHost).filter(Boolean));
 /* GitHub Codespaces forwards ports at https://<name>-<port>.<domain> (default app.github.dev)
    but does not set CODESPACE_PUBLIC_HOST. Detect that host only when actually running inside a
    Codespace, gated on CODESPACE_NAME / CODESPACE_WORKSPACE_DIR so this never becomes a Host-header
@@ -5183,9 +5191,9 @@ const server = http.createServer(async (req, res) => {
   res.setHeader('Access-Control-Allow-Private-Network', 'true');
   res.setHeader('Access-Control-Max-Age', '600');
 
-  const hostOnly = h => String(h || '').toLowerCase().replace(/:\d+$/, '');
-  const localHost = /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i.test(req.headers.host || '');
-  const publicHost = (!!PUBLIC_HOST && hostOnly(req.headers.host) === hostOnly(PUBLIC_HOST))
+  const requestHost = normalizeRequestHost(req.headers.host);
+  const localHost = /^(127\.0\.0\.1|localhost|\[::1\])$/.test(requestHost);
+  const publicHost = ALLOWED_REQUEST_HOSTS.has(requestHost)
     || isCodespaceForwardedHost(req.headers.host);
   if (!localHost && !publicHost) {
     // Log bounded proxy-routing metadata only; never log authorization, cookies, tokens, or bodies.
